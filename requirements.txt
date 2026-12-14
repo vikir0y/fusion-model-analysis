@@ -1,0 +1,105 @@
+# analysis-fusion-models: dependencies and setup/run instructions.
+# Tested on Windows x64, Python 3.12.10, NVIDIA RTX 4080, driver 610.88.
+# The explicit CUDA build below prevents installing CPU-only PyTorch.
+--extra-index-url https://download.pytorch.org/whl/cu132
+
+# Direct dependencies: GPU embedding, CPU HNSW indexing, and BM25 retrieval.
+torch==2.15.0+cu132
+sentence-transformers==6.3.0
+faiss-cpu==1.16.1
+pyserini==2.5.0
+
+# Known-working model/numeric backend versions for the dependencies above.
+transformers==5.27.0
+numpy==2.5.5
+
+# Other required libraries (tokenizers, huggingface-hub, scipy, scikit-learn,
+# pyjnius, etc.) are installed automatically through these dependencies.
+# This pins the main stack, not every transitive dependency in the environment.
+# argparse, itertools, json, pathlib, and time belong to Python's standard library.
+
+# -----------------------------------------------------------------------------
+# 1. PREREQUISITES
+# -----------------------------------------------------------------------------
+# Use Python 3.12 and a 64-bit Windows environment. WSL is not required.
+# GPU embedding needs an NVIDIA driver compatible with CUDA 13.2.
+# The PyTorch wheel includes its CUDA runtime; a separate CUDA toolkit is not
+# required for these scripts. HNSW construction runs on CPU and uses system RAM.
+# BM25 additionally requires Java 21: set JAVA_HOME to the JDK installation and
+# include its bin directory in PATH. Verify it with: java -version
+# Java and NVIDIA drivers are external prerequisites, not pip packages.
+# Full-corpus artifacts need roughly 14 GB for embeddings and 16+ GB for HNSW,
+# plus caches/temporary headroom. The tested machine has 64 GB system RAM.
+
+# -----------------------------------------------------------------------------
+# 2. SETUP: run in VS Code's Windows PowerShell terminal, from the project root
+# -----------------------------------------------------------------------------
+# If a working .venv already exists, skip the creation command.
+# py -3.12 -m venv .venv
+# .\.venv\Scripts\python.exe -m pip install --upgrade pip
+# .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# .\.venv\Scripts\python.exe -m pip check
+# .\.venv\Scripts\python.exe -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"
+# Expect the CUDA build above and True. In VS Code, choose Python: Select
+# Interpreter -> .venv\Scripts\python.exe. The commands here use it directly,
+# so activating the environment is optional.
+
+# -----------------------------------------------------------------------------
+# 3. INPUT DATA
+# -----------------------------------------------------------------------------
+# Place the original passage corpus at:
+#   msmarco-dataset/collection/collection.tsv
+# Each record must be: integer_passage_id<TAB>passage_text
+# The scripts read the original corpus/shards without modifying them.
+
+# -----------------------------------------------------------------------------
+# 4. GENERATE EMBEDDINGS: GPU, 384 dimensions, FP32, normalized
+# -----------------------------------------------------------------------------
+# Run each command below separately. The final command starts the full job.
+# Create the logs folder if needed; -Force also accepts an existing folder.
+# New-Item -ItemType Directory -Force -Path logs | Out-Null
+# $embeddingLog = "logs\embedding-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+# .\.venv\Scripts\python.exe -u src\msmarco_embedding.py --batch-size 1024 2>&1 | Tee-Object -FilePath $embeddingLog
+#
+# Output: embeddings/msmarco-minilm-l6-v2-fp32/
+# Each shard-*.pt stores aligned embeddings (float32, N x 384) and passage_ids
+# (int64). manifest.json records shard order/counts and completion status.
+# The MiniLM model downloads to the Hugging Face cache on first use.
+# Batch size may be 512-2048; CUDA OOM retries use smaller batches down to 512.
+# The model truncates passages to its default 256-token maximum.
+# If completed embeddings already exist, skip this stage.
+
+# -----------------------------------------------------------------------------
+# 5. BUILD THE HNSW INDEX: CPU, after manifest.json has "complete": true
+# -----------------------------------------------------------------------------
+# $indexLog = "logs\hnsw-indexing-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+# .\.venv\Scripts\python.exe -u src\dense_sem_index.py --threads 12 2>&1 | Tee-Object -FilePath $indexLog
+#
+# Output: indexes/msmarco-hnsw32-ip.faiss
+# Defaults: M=32, efConstruction=200, efSearch=128, inner-product metric.
+# The index retains original passage IDs. No embedding model or GPU is needed
+# during index construction. Use the same model and normalized query vectors
+# when searching the saved index.
+# Inspect options without starting a job:
+# .\.venv\Scripts\python.exe src\dense_sem_index.py --help
+# .\.venv\Scripts\python.exe src\msmarco_embedding.py --help
+
+# -----------------------------------------------------------------------------
+# 6. EXISTING OUTPUTS / INTERRUPTED RUNS
+# -----------------------------------------------------------------------------
+# Keep job terminals open until completion. The scripts do not support resume.
+# Embedding requires an empty output directory. To rebuild, choose a new path
+# with --output-dir, then pass that same path to the indexer's --shard-dir.
+# Indexing refuses an existing output index or its .tmp file; use --output to
+# choose a new index filename. The full index is written only after all shards
+# have been added. Completed embeddings do not need to be regenerated.
+# Keep terminal logs in logs/, outside the embedding output directory.
+
+# -----------------------------------------------------------------------------
+# 7. OPTIONAL BM25 RETRIEVAL: run from the project root, with Java 21 configured
+# -----------------------------------------------------------------------------
+# .\.venv\Scripts\python.exe -c "from src.bm25_index_msmarco import bm25_searcher; print([(hit.docid, hit.score) for hit in bm25_searcher.search('example query', k=3)])"
+# Importing this module initializes the msmarco-v1-passage prebuilt index.
+# First use may download/extract a large index; allow additional disk space and
+# internet access. There is no single app/server entry point: the two CLI
+# stages above and the importable BM25 searcher are the current project tools.
