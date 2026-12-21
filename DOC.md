@@ -1,13 +1,15 @@
 # analysis-fusion-models
 
-MS MARCO passage retrieval with BM25 and dense embeddings. The current pipeline generates normalized, 384-dimensional FP32 embeddings on an NVIDIA RTX 4080, saves them as reusable PyTorch shards, builds CPU FAISS indexes, and exports lexical/semantic candidate pools for the development queries.
+MS MARCO passage retrieval with BM25 and dense embeddings. The current pipeline generates normalized, 384-dimensional FP32 embeddings on an NVIDIA RTX 4080, saves them as reusable PyTorch shards, builds CPU FAISS indexes, exports lexical/semantic candidate pools, samples 500 pairs per query, and grades sampled pairs through the OpenAI API.
 
 ```text
 collection.tsv -> GPU embeddings -> .pt shards + manifest -> CPU FlatIP or HNSW index
 queries.dev.tsv -> BM25 top-k + dense top-k -> deduplicated candidates with both scores
+candidate JSON -> sample 500 pairs/query -> sampled JSON
+sampled JSON + query/passage text -> OpenAI relevance grades -> SQLite checkpoint + final JSON
 ```
 
-The corpus, queries, qrels, completed embeddings, and existing indexes are inputs to later stages. Candidate generation reads them without rebuilding or modifying them.
+The corpus, queries, qrels, completed embeddings, and existing indexes are inputs to later stages. The scripts read the relevant inputs without modifying them. Sampling does not assign relevance labels; the later grading stage assigns model-generated grades from 0 through 3.
 
 ## Project history and completed artifacts
 
@@ -26,6 +28,8 @@ The existing embedding manifest records **8,841,823 passages in 135 shards**, wi
 | Embedding shards and metadata | `embeddings/msmarco-minilm-l6-v2-fp32/` | Approximately 13.65 GB including passage IDs |
 | Exact FlatIP index | `indexes/msmarco-flat-ip.faiss` | 13,651,774,802 bytes |
 | Approximate HNSW index | `indexes/msmarco-hnsw32-ip.faiss` | 16,057,891,835 bytes |
+| FlatIP candidate pool: 181,833,257 pairs | `output/dev-flat-k1000.json` | 22,269,218,572 bytes |
+| Sample: 50,546,500 pairs, 500 for each of 101,093 queries | `output/dev-flat-k1000-sampled-500-per-query.json` | 6,193,050,339 bytes |
 
 These figures describe the current local artifacts, rather than a runtime estimate for future runs. Skip completed stages unless rebuilding into a new output location.
 
@@ -38,6 +42,8 @@ src/
   msmarco_embedding.py        GPU embedding and persistent shard generation
   dense_sem_index.py          CPU HNSW/FlatIP index construction
   search_sem_lex.py           Development-query candidate-pool export
+  samp_queries_mrmarco.py     Uniform random sampling of pairs within each query
+  samp_20k_pairs_msmarco.py    OpenAI relevance grading with checkpoint/resume
 msmarco-dataset/
   collection/collection.tsv
   queries/queries.train.tsv
@@ -54,12 +60,15 @@ indexes/
 output/
   dev-flat-k1000.json
   dev-hnsw-k1000.json
+  dev-flat-k1000-sampled-500-per-query.json
+  msmarco-relevance-graded.json                     Published when grading finishes
+  msmarco-relevance-graded.json.checkpoint.sqlite3  Saved progress during grading
 logs/
 ```
 
-The current embedding entry point is `src/msmarco_embedding.py`. Earlier versions of the project used the filename `dense_index_msmarco.py`.
+The current embedding entry point is `src/msmarco_embedding.py`. Earlier versions of the project used the filename `dense_index_msmarco.py`. The current sampling entry point is `src/samp_queries_mrmarco.py`; earlier conversation examples used `sampling_queries_mrmarco.py`.
 
-Git ignores `.venv/`, `embeddings/`, `indexes/`, `output/`, and `msmarco-dataset/`. The repository tracks source code, requirements, and the existing job logs.
+Git ignores `.venv/`, `embeddings/`, `indexes/`, `output/`, `msmarco-dataset/`, and `quora-dataset/`. Source code, requirements, documentation, and job logs can be tracked; new files still need to be added to Git deliberately.
 
 ## Tested environment and installation
 
@@ -76,6 +85,7 @@ The current workflow runs in **native Windows**, with GPU embedding and CPU FAIS
 | FAISS | `faiss-cpu==1.16.1` |
 | Pyserini | `2.5.0` |
 | NumPy backend dependency | `2.5.5` |
+| OpenAI Python SDK, for relevance grading | `3.66.0`, installed separately from `requirements.txt` |
 | Java | JDK 21 for Pyserini/Lucene |
 | System RAM | Tested machine: 64 GB |
 
@@ -95,6 +105,14 @@ java -version
 Expect the CUDA-enabled PyTorch build and `True` for CUDA availability. Configure `JAVA_HOME` to the JDK 21 installation and include its `bin` directory in `PATH`. Java and the NVIDIA driver are external prerequisites, not pip packages. `requirements.txt` pins the main package stack, rather than every transitive dependency.
 
 In VS Code, select **Python: Select Interpreter -> .venv\Scripts\python.exe**. The commands below use that interpreter directly, so activation is optional. A Linux/WSL environment requires its own Linux Python installation and virtual environment.
+
+For Stage 5, install the OpenAI SDK in the same environment if it is not already installed:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "openai==3.66.0"
+```
+
+`requirements.txt` currently covers the retrieval stack and does not list `openai`. The installed SDK supplies its own transport dependencies; this grading script does not require a tokenizer package. Sampling uses only Python's standard library. Relevance grading uses the local CPU for text lookup and bookkeeping, with model inference performed remotely by OpenAI.
 
 ## Input data
 
@@ -223,6 +241,8 @@ FlatIP backfills reconstruct by original passage ID. HNSW backfills map the orig
 
 Raw pairwise BM25 scores may show small floating-point differences from retrieved hit scores because of Lucene/Pyserini retrieval rounding and tie handling. TMM is applied after these raw scores are completed. The two normalized scores are not combined into a final ranking.
 
+Query encoding uses the selected PyTorch device, normally the GPU. BM25, the installed CPU FAISS search, candidate unions, missing-score completion, and TMM normalization run on the CPU. Query encoding and retrieval are batched, while the outer query-batch loop finishes one batch before starting the next.
+
 ### Theoretical min-max normalization
 
 For each query, let `U_q` be its deduplicated lexical/semantic candidate union. Each retriever has its own raw maximum over **all passages in that union**, including candidates whose scores were backfilled:
@@ -312,14 +332,235 @@ The full run uses all **101,093 development queries**, including queries absent 
 
 FlatIP scans all stored vectors, while missing lexical-score backfills can require many individual query/document computations. Full generation can be expensive. Benchmark a small query sample before selecting thread count, query batch size, or HNSW search parameters; completed indexing times do not predict candidate-generation time.
 
+## Stage 4: sample 500 pairs per query
+
+`src/samp_queries_mrmarco.py` reads `output/dev-flat-k1000.json` and selects **500 distinct pairs per query**, uniformly at random without replacement. The default seed is **42**. Repeating the same input, seed, and implementation reproduces the selected subset; selected rows are written in their original order.
+
+This is an intermediate candidate sample. All input pairs are eligible, including pairs that may also appear in qrels. The sampler does not read qrels, exclude known positives, assign labels, or create a set of 20,000 negatives.
+
+The completed local sample contains **50,546,500 pairs across 101,093 queries**, exactly 500 per query. Its default path is:
+
+```text
+output/dev-flat-k1000-sampled-500-per-query.json
+```
+
+The output is a single JSON array with the same four fields as Stage 3: `query_id`, `passage_id`, `lexical_score`, and `semantic_score`. Original IDs and TMM-normalized scores are preserved; sampling does not recompute or renormalize them.
+
+To create a new sample with terminal logging, run these commands separately from the project root. Skip this stage if the completed sample above is already available:
+
+```powershell
+$samplingLog = "logs\sampling-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\samp_queries_mrmarco.py --samples-per-query 500 --seed 42 2>&1 | Tee-Object -FilePath $samplingLog
+```
+
+| Option | Default / purpose |
+|---|---|
+| `--input` | `output/dev-flat-k1000.json` |
+| `--output` | `output/<input-stem>-sampled-<N>-per-query.json` |
+| `--samples-per-query` | `500` |
+| `--seed` | `42` |
+| `--log-every` | Progress every `1000` completed queries |
+
+The reader expects the project's JSON-array layout: one candidate object per line, with all candidates for each query contiguous. It holds one query's candidates in memory plus the set of query IDs already encountered. It rejects malformed records, non-finite scores, duplicate passages within a query, repeated noncontiguous query groups, and queries with fewer candidates than requested. It fails instead of duplicating candidates to reach 500.
+
+The sampler refuses an existing final output or `.tmp` output, and publishes the completed JSON only after processing the input successfully. It does not implement resume. To produce a different sample, choose a new `--output` filename.
+
+```powershell
+.\.venv\Scripts\python.exe src\samp_queries_mrmarco.py --help
+```
+
+## Stage 5: grade sampled pairs with OpenAI
+
+`src/samp_20k_pairs_msmarco.py` streams the sampled JSON, looks up query text in `msmarco-dataset/queries/queries.dev.tsv`, and looks up passage text in `msmarco-dataset/collection/collection.tsv`. The configured default model is **`gpt-6-luna`** through Chat Completions, with `reasoning_effort="none"`. Model availability and current pricing are listed on the [OpenAI model page](https://developers.openai.com/api/docs/models/gpt-6-luna).
+
+The original GPT-3.5 Turbo request was replaced because that model is no longer available in the API. See its [model status](https://developers.openai.com/api/docs/models/gpt-3.5-turbo).
+
+### Relevance grades and run scope
+
+The authoritative grading prompt is the `PROMPT` constant in the source file. It contains the rubric and labeled examples, and requests a one- or two-sentence explanation followed by exactly one grade digit on the last line.
+
+| Grade | Meaning | Counts toward the negative target? |
+|---|---|---|
+| `0` | Unrelated to the query | Yes |
+| `1` | Related to the topic but does not answer | Yes |
+| `2` | Partial, unclear, or buried answer | No |
+| `3` | Direct and precise answer | No |
+
+These are model-generated relevance judgments, rather than additional human qrels. The four-level scale differs from the binary qrels label, where `1` means relevant. Review prompt examples against the rubric before a large grading run. The grading script does not use qrels to exclude or override any pairs.
+
+Choose exactly one scope flag:
+
+- `--target-negatives 20000`: process input order until exactly 20,000 accepted grades of `0` or `1` have been collected, provided enough negatives are available. The last local batches are capped by the remaining negative target.
+- `--all-pairs`: grade every pair in the input, currently 50,546,500 pairs in the complete sample.
+
+**Both modes save every judged pair**, including grades `2` and `3`. Therefore collecting 20,000 negatives can require more than 20,000 API calls and produce more than 20,000 output entries. Despite the script's filename, it does not randomly select 20,000 rows. Stopping early follows the existing query order and may cover only the earlier query pools.
+
+`--max-pairs N` optionally caps the input rows processed, for example during a pilot. If that cap or the end of input is reached before the negative target, the script still exports the judged pairs and logs a warning that the target was not reached.
+
+### API key and billing setup
+
+Create a key for the intended project on the [API keys page](https://platform.openai.com/api-keys). The organization needs usable API credits or an appropriate billing arrangement. Manage this on the [API billing page](https://platform.openai.com/account/billing); API billing is separate from ChatGPT billing. See the [prepaid billing guide](https://help.openai.com/en/articles/8264644-setting-up-and-managing-prepaid-api-billing).
+
+In the **same VS Code PowerShell terminal** used to launch grading, set the key if it is not already set. This command prompts for it without displaying the entered value:
+
+```powershell
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new("", (Read-Host "OpenAI API key" -AsSecureString)).Password
+```
+
+Check that it is present without printing the key:
+
+```powershell
+[bool]$env:OPENAI_API_KEY
+```
+
+The result should be `True`. The variable lasts for that terminal session, and the SDK reads it automatically. Keep the actual key out of source files, documentation, Git, and logs.
+
+### Local validation and a small API pilot
+
+A dry run resolves the first five pairs without making API requests or creating a checkpoint/output:
+
+```powershell
+.\.venv\Scripts\python.exe -u src\samp_20k_pairs_msmarco.py --all-pairs --max-pairs 5 --dry-run
+```
+
+The dry run still scans the full corpus once to build byte offsets, then checks the requested local sample. It validates local lookup and prompt formatting, not API credentials, billing, model access, or live model response behavior. The corpus lookup validates sequential passage IDs from `0` and uses a read-only memory map; the offset array for the current corpus takes approximately 67.5 MiB.
+
+A paid pilot can use a separate output so it does not occupy the full run's output path:
+
+```powershell
+$pilotLog = "logs\relevance-pilot-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\samp_20k_pairs_msmarco.py --all-pairs --max-pairs 100 --output output\msmarco-relevance-pilot.json --rpm 5000 --tpm 2000000 2>&1 | Tee-Object -FilePath $pilotLog
+```
+
+The pilot and the grading commands below make paid API requests. Use pilot results to inspect grading quality, token usage, the negative fraction, and achieved throughput.
+
+### Run grading with terminal logs
+
+Use the existing `logs/` folder. If it is absent in a new checkout, create it once with `New-Item -ItemType Directory -Force -Path logs | Out-Null`. Run the following separately and in order, after setting the API key. These commands start a fresh grading job; use the resume command below instead when its checkpoint already exists.
+
+```powershell
+$logPath = "logs\relevance-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\samp_20k_pairs_msmarco.py --model gpt-6-luna --target-negatives 20000 --workers 64 --batch-size 256 --rpm 5000 --tpm 2000000 2>&1 | Tee-Object -FilePath $logPath
+```
+
+To grade the entire input instead, replace `--target-negatives 20000` with `--all-pairs`. The two scope flags cannot be combined.
+
+`-u` keeps Python output unbuffered. `2>&1` merges error/progress messages into the captured stream, and `Tee-Object` displays it in the terminal while writing the timestamped log. These logs contain terminal messages; full model replies and pair-level grades are stored in the checkpoint, and the final graded rows go to JSON.
+
+### Batch size, concurrency, and rate limits
+
+**The current implementation sends one query-passage pair per OpenAI request.** A local batch of 256 pairs normally queues 256 separate requests, with up to 64 workers, subject to rate limits. As requests finish, workers pick up queued pairs. The next local batch starts after the current batch finishes. Increasing `--batch-size` does not put multiple pairs into one API request.
+
+| Option | Code default / purpose |
+|---|---|
+| `--input` | `output/dev-flat-k1000-sampled-500-per-query.json` |
+| `--queries` | `msmarco-dataset/queries/queries.dev.tsv` |
+| `--corpus` | `msmarco-dataset/collection/collection.tsv` |
+| `--model` | `gpt-6-luna` |
+| `--workers` | `64`, maximum concurrent worker calls |
+| `--batch-size` | `256`, maximum pairs buffered/scheduled in a local batch |
+| `--rpm` | `300`, request budget per minute |
+| `--tpm` | `300000`, conservative token-reservation budget per minute |
+| `--max-output-tokens` | `256`, maximum completion tokens per request |
+| `--max-retries` | `5`, up to six total attempts per pair for transient errors |
+| `--timeout` | `60` seconds per API attempt, not a deadline for the whole retry sequence |
+| `--max-pairs` | Optional absolute input-row cap, not an additional count on resume |
+| `--output` | `output/msmarco-relevance-graded.json` |
+| `--checkpoint` | `<output-path>.checkpoint.sqlite3` |
+| `--resume` | Reuse an existing matching checkpoint |
+| `--dry-run` | Resolve the first local batch without API calls or output writes |
+
+The workspace owner's reported limits are **5,000 RPM and 2,000,000 TPM**. The commands above override the lower code defaults with those values. Use limits allowed for the project actually associated with the API key; account limits do not automatically update local CLI defaults. See [OpenAI rate limits](https://developers.openai.com/api/docs/guides/rate-limits).
+
+The limiter uses a deliberately conservative reservation, rather than a verified model-token count:
+
+```text
+estimated_tokens = UTF-8 bytes of the complete formatted prompt + max_output_tokens + 128
+```
+
+It shares request and token budgets across workers and tracks token reservations in a rolling 60-second window. The RPM pacing interval is `60 / rpm` seconds. The approximate sustained ceiling in requests per second is:
+
+```text
+min(rpm / 60, tpm / (60 * average_reserved_tokens), workers / average_API_latency_seconds)
+```
+
+For an illustrative average reservation of about 4,811 units per pair, the code defaults allow approximately 62 pairs/minute; `--rpm 5000 --tpm 2000000` raises the token-budget ceiling to approximately 416 pairs/minute. These are calculations, not measured model performance. Actual request lengths, latency, retries, batch boundaries, and checkpoint writes affect throughput. Short bursts and waits are possible, and more workers alone cannot overcome the token budget.
+
+The reservation is not the billed input/output token count. The SDK response exposes `usage.prompt_tokens`, `usage.completion_tokens`, and `usage.total_tokens`; the current checkpoint records only their combined `total_tokens` value. Use current model pricing and observed usage for cost estimates.
+
+### Graded output and checkpoints
+
+At normal completion or the selected stopping point, the script exports one flat JSON array to:
+
+```text
+output/msmarco-relevance-graded.json
+```
+
+Each entry contains exactly five fields. The following is an illustrative format example, not a measured model judgment:
+
+```json
+[
+  {
+    "query_id": "1048578",
+    "passage_id": "12854",
+    "lexical_score": 0.42,
+    "semantic_score": 0.78,
+    "relevance_score": 1
+  }
+]
+```
+
+Original IDs and scores are preserved, and `relevance_score` is an integer from `0` through `3`. Explanations and API metadata are not added to this final five-field schema.
+
+Progress is saved separately to a SQLite database:
+
+```text
+output/msmarco-relevance-graded.json.checkpoint.sqlite3
+```
+
+The checkpoint stores original candidate rows, accepted grades, raw replies, combined token usage, request IDs, errors, run identity, and the input position. SQLite can also create `-wal` and `-shm` sidecar files during use.
+
+Each completed response is committed to the checkpoint as it is received. After a complete local batch succeeds, the next input position is committed. The next batch then starts. There is one checkpoint for the run, rather than a new file for each batch. The final JSON is exported at the end, not after every batch, and is published by renaming a completed `.tmp` file.
+
+The prompt requests a final nonempty line containing one digit `0` through `3`. For a completed, non-refused response, the parser also accepts that digit after sentence-ending punctuation and whitespace at the end of the explanation, such as `The passage does not answer the query. 0`. It does not extract arbitrary trailing numbers or accept decimal/out-of-range grades. API errors, incomplete responses, and malformed grades are recorded as errors, never converted into grade `0`. Temporary errors are retried with rate limiting and backoff; permanent failures stop the run while retaining completed judgments.
+
+### Resume an interrupted run
+
+A first run omits `--resume` and creates its checkpoint automatically. After the previous process has exited, an interrupted run can use the same paths and generation settings with `--resume`:
+
+```powershell
+$resumeLog = "logs\relevance-resume-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\samp_20k_pairs_msmarco.py --model gpt-6-luna --target-negatives 20000 --workers 64 --batch-size 256 --rpm 5000 --tpm 2000000 --resume 2>&1 | Tee-Object -FilePath $resumeLog
+```
+
+Resume requires an existing, recognized checkpoint. Already accepted grades are reused; missing or failed ungraded rows can be requested again. Saved results minimize repeated work, but a request completed remotely before its response was saved locally can still be repeated after an interruption.
+
+Before submitting requests, resume also rechecks saved completed responses whose only error was the earlier strict final-line grade format. If the parser can now read the grade unambiguously, it saves that judgment locally and skips another API request for that pair. This recovery preserves the original reply, token usage, request ID, and scores; it does not reinterpret refusals, truncated replies, or API errors as grades.
+
+Checkpoint identity includes the resolved paths, sizes, and modification times of all three input files; the model; the prompt hash; the output-token limit; and the reasoning setting. A changed prompt, model, input identity, or output-token limit requires a separate grading checkpoint. Workers, local batch size, RPM, and TPM can change during resume without invalidating saved grades. Editing this documentation does not change checkpoint identity.
+
+Existing final JSON or `.tmp` outputs remain protected even with `--resume`. If a pilot finished successfully and published its JSON, continue its paid labels into a **new output** by explicitly selecting the old checkpoint, removing the pilot's input cap, and using `--resume`:
+
+```powershell
+$continuationLog = "logs\relevance-after-pilot-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\samp_20k_pairs_msmarco.py --target-negatives 20000 --output output\msmarco-relevance-after-pilot.json --checkpoint output\msmarco-relevance-pilot.json.checkpoint.sqlite3 --resume --rpm 5000 --tpm 2000000 2>&1 | Tee-Object -FilePath $continuationLog
+```
+
+Use a larger or removed `--max-pairs` limit when continuing a pilot. Run only one process against a given checkpoint at a time. To start an independent grading experiment, choose a new output and checkpoint instead of reusing saved labels from a different prompt.
+
+```powershell
+.\.venv\Scripts\python.exe src\samp_20k_pairs_msmarco.py --help
+```
+
 ## Existing outputs, failures, and reruns
 
 - Embedding requires an empty output directory. Use a new `--output-dir` when rebuilding.
 - Index building refuses an existing final index or its `.tmp` file. Choose a new `--output` when rebuilding.
 - Candidate export protects existing final/temporary outputs. It writes to a `.tmp` file, closes the JSON array and file on successful completion, then renames it to the final `.json` filename. Choose a new output filename when rerunning a smoke test or full job.
-- The scripts do not implement resume. Completed embedding shards can remain after interruption, but an incomplete manifest must not be treated as a completed corpus.
+- Embedding, index building, candidate export, and random sampling do not implement resume. Completed embedding shards can remain after interruption, but an incomplete manifest must not be treated as a completed corpus. OpenAI grading supports the checkpoint/resume workflow described in Stage 5.
 - Keep log files in `logs/`, outside the embedding output folder. Temporary candidate output from an interrupted job is incomplete and may not be valid JSON; it is not published as the final file.
 - Dataset files, embedding shards, and saved indexes are read as inputs to candidate export. Candidate rows go to the chosen output; first use may also populate the model and Pyserini caches described above.
+- Sampling and grading read their source JSON/TSV inputs without modifying them. Keep the project's one-object-per-line JSON-array layout for later stages. Logs, checkpoints, and final graded JSON are separate artifacts.
 
-The commands in this document are examples to run deliberately. Creating or reading this document does not start downloads, embedding, indexing, or the full candidate job.
+The commands in this document are examples to run deliberately. Creating or reading this document does not start downloads, embedding, indexing, candidate generation, sampling, or paid API requests.
 
