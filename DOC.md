@@ -1,15 +1,18 @@
 # analysis-fusion-models
 
-MS MARCO passage retrieval with BM25 and dense embeddings. The current pipeline generates normalized, 384-dimensional FP32 embeddings on an NVIDIA RTX 4080, saves them as reusable PyTorch shards, builds CPU FAISS indexes, exports lexical/semantic candidate pools, samples 500 pairs per query, and grades sampled pairs through the OpenAI API.
+MS MARCO passage retrieval with BM25 and dense embeddings. The current pipeline generates normalized, 384-dimensional FP32 embeddings on an NVIDIA RTX 4080, saves them as reusable PyTorch shards, builds CPU FAISS indexes, exports lexical/semantic candidate pools, samples 500 pairs per query, grades sampled pairs through the OpenAI API, and plots a balanced dataset of 20,000 positive and 20,000 negative pairs.
 
 ```text
 collection.tsv -> GPU embeddings -> .pt shards + manifest -> CPU FlatIP or HNSW index
 queries.dev.tsv -> BM25 top-k + dense top-k -> deduplicated candidates with both scores
 candidate JSON -> sample 500 pairs/query -> sampled JSON
 sampled JSON + query/passage text -> OpenAI relevance grades -> SQLite checkpoint + final JSON
+qrels + full candidate scores + graded negatives -> 40,000-pair plot dataset -> scatter PNG/window
 ```
 
 The corpus, queries, qrels, completed embeddings, and existing indexes are inputs to later stages. The scripts read the relevant inputs without modifying them. Sampling does not assign relevance labels; the later grading stage assigns model-generated grades from 0 through 3.
+
+To view the existing scatter plot, go directly to [Stage 6](#stage-6-build-and-view-the-scatter-plot). Reopening it does not require rerunning embeddings, retrieval, sampling, or paid relevance grading.
 
 ## Project history and completed artifacts
 
@@ -30,6 +33,9 @@ The existing embedding manifest records **8,841,823 passages in 135 shards**, wi
 | Approximate HNSW index | `indexes/msmarco-hnsw32-ip.faiss` | 16,057,891,835 bytes |
 | FlatIP candidate pool: 181,833,257 pairs | `output/dev-flat-k1000.json` | 22,269,218,572 bytes |
 | Sample: 50,546,500 pairs, 500 for each of 101,093 queries | `output/dev-flat-k1000-sampled-500-per-query.json` | 6,193,050,339 bytes |
+| Graded sample: 22,390 pairs, including 20,000 grades 0/1 | `output/msmarco-relevance-graded.json` | 3,223,653 bytes |
+| Balanced plot dataset: 40,000 distinct pairs | `output/msmarco-20-20-plot-pairs.json` | 5,711,128 bytes |
+| Scatter plot | `output/msmarco-20-20-plot-pairs.png` | 1,106,971 bytes |
 
 These figures describe the current local artifacts, rather than a runtime estimate for future runs. Skip completed stages unless rebuilding into a new output location.
 
@@ -44,6 +50,7 @@ src/
   search_sem_lex.py           Development-query candidate-pool export
   samp_queries_mrmarco.py     Uniform random sampling of pairs within each query
   samp_20k_pairs_msmarco.py    OpenAI relevance grading with checkpoint/resume
+  lex_sem_plot.py             Balanced positive/negative dataset and scatter plot
 msmarco-dataset/
   collection/collection.tsv
   queries/queries.train.tsv
@@ -63,12 +70,14 @@ output/
   dev-flat-k1000-sampled-500-per-query.json
   msmarco-relevance-graded.json                     Published when grading finishes
   msmarco-relevance-graded.json.checkpoint.sqlite3  Saved progress during grading
+  msmarco-20-20-plot-pairs.json                    Reusable 20k-positive/20k-negative dataset
+  msmarco-20-20-plot-pairs.png                     Saved scatter plot
 logs/
 ```
 
 The current embedding entry point is `src/msmarco_embedding.py`. Earlier versions of the project used the filename `dense_index_msmarco.py`. The current sampling entry point is `src/samp_queries_mrmarco.py`; earlier conversation examples used `sampling_queries_mrmarco.py`.
 
-Git ignores `.venv/`, `embeddings/`, `indexes/`, `output/`, `msmarco-dataset/`, and `quora-dataset/`. Source code, requirements, documentation, and job logs can be tracked; new files still need to be added to Git deliberately.
+Git currently ignores `.venv/`, `embeddings/`, `indexes/`, `output/`, `msmarco-dataset/`, `quora-dataset/`, and `logs/`. New logs and generated data are ignored by default. Earlier log files already tracked by Git remain tracked despite the ignore rule. Source code, requirements, and documentation are maintained in the repository.
 
 ## Tested environment and installation
 
@@ -86,6 +95,7 @@ The current workflow runs in **native Windows**, with GPU embedding and CPU FAIS
 | Pyserini | `2.5.0` |
 | NumPy backend dependency | `2.5.5` |
 | OpenAI Python SDK, for relevance grading | `3.66.0`, installed separately from `requirements.txt` |
+| Matplotlib, for the scatter plot | `3.11.2`, installed separately from `requirements.txt` |
 | Java | JDK 21 for Pyserini/Lucene |
 | System RAM | Tested machine: 64 GB |
 
@@ -113,6 +123,14 @@ For Stage 5, install the OpenAI SDK in the same environment if it is not already
 ```
 
 `requirements.txt` currently covers the retrieval stack and does not list `openai`. The installed SDK supplies its own transport dependencies; this grading script does not require a tokenizer package. Sampling uses only Python's standard library. Relevance grading uses the local CPU for text lookup and bookkeeping, with model inference performed remotely by OpenAI.
+
+For Stage 6, install Matplotlib in the same environment if it is not already installed:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "matplotlib==3.11.2"
+```
+
+`requirements.txt` also does not currently list `matplotlib`. The plotting stage runs locally using Matplotlib and existing JSON/TSV inputs. It does not require an API key, API credits, Java, FAISS, or a GPU.
 
 ## Input data
 
@@ -500,13 +518,7 @@ Each entry contains exactly five fields. The following is an illustrative format
 
 ```json
 [
-  {
-    "query_id": "1048578",
-    "passage_id": "12854",
-    "lexical_score": 0.42,
-    "semantic_score": 0.78,
-    "relevance_score": 1
-  }
+  {"query_id":"1048578","passage_id":"12854","lexical_score":0.42,"semantic_score":0.78,"relevance_score":1}
 ]
 ```
 
@@ -552,15 +564,126 @@ Use a larger or removed `--max-pairs` limit when continuing a pilot. Run only on
 .\.venv\Scripts\python.exe src\samp_20k_pairs_msmarco.py --help
 ```
 
+## Stage 6: build and view the scatter plot
+
+`src/lex_sem_plot.py` creates or reuses a balanced dataset of **40,000 unique query-passage pairs** and plots their stored lexical and semantic scores. The 20,000-per-class counts apply across the whole dataset. It uses the final graded JSON from Stage 5, rather than reading or altering the SQLite grading checkpoint.
+
+| Input | Purpose |
+|---|---|
+| `msmarco-dataset/qrels.dev.tsv` | Human-judged positive pairs: query ID in column 1, passage ID in column 3, relevance `1` in column 4 |
+| `output/dev-flat-k1000.json` | Stored lexical/semantic scores for qrels-positive pairs |
+| `output/msmarco-relevance-graded.json` | Eligible model-graded negatives with relevance `0` or `1` |
+
+### Building the balanced dataset
+
+When no valid saved dataset is available, the script:
+
+1. Reads the qrels positives and deduplicates query-passage keys.
+2. Reads the graded JSON and excludes **all known qrels-positive pairs** from the grade-0/1 negative population. It reports how many were found and excluded, and checks that 20,000 eligible negatives remain before scanning the large candidate file.
+3. Streams the full candidate JSON once, retaining the stored scores for matching qrels pairs. Qrels positives absent from the candidate pool are counted and skipped; their scores are not synthesized.
+4. Uniformly samples 20,000 from the complete matched-positive population, without replacement, using seed **42**, and assigns `relevance_score: 3` to those selected positives.
+5. Uniformly selects 20,000 eligible negatives without replacement, retaining their original relevance grades `0` or `1`.
+6. Saves the 20,000 positive rows followed by the 20,000 negative rows into one JSON array:
+
+```text
+output/msmarco-20-20-plot-pairs.json
+```
+
+The format is the same five-field schema shown in Stage 5: `query_id`, `passage_id`, `lexical_score`, `semantic_score`, and `relevance_score`. Query/passage IDs and both scores are preserved. Assigning grade `3` to qrels positives is a **plotting convention requested for this dataset**, not a claim that the API assigned those pairs grade `3`. No scores are recomputed, clipped, or normalized again.
+
+If there are fewer than 20,000 eligible negatives or fewer than 20,000 matched positives, the script reports an error instead of duplicating pairs or inventing scores. Only qrels-matching rows are retained during the large-file scan; the complete candidate JSON is never loaded into RAM.
+
+The latest read-only check of the local inputs found **0 known qrels-positive pairs among the 20,000 graded negatives**, so **0 were excluded**. The existing plot dataset was verified to contain 40,000 distinct pairs: 20,000 grade `3`, 12,327 grade `0`, and 7,673 grade `1`. Negative rows match their original graded records. Exclusion counts are recalculated on a new build or explicit rebuild, not on cached viewing runs.
+
+### Run the plot and view it next time
+
+Run this from the project root in the VS Code PowerShell terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -u src\lex_sem_plot.py --show
+```
+
+On the first build, this command scans the large candidate pool and creates the balanced JSON. On later runs, a valid saved 40,000-pair JSON is reused, so the positive/negative sampling and candidate scan are skipped. `--show` opens an interactive plot window after saving the PNG.
+
+The default image is:
+
+```text
+output/msmarco-20-20-plot-pairs.png
+```
+
+You can open that PNG directly in VS Code without rerunning the script. To save/regenerate the image without opening a window, omit `--show`:
+
+```powershell
+.\.venv\Scripts\python.exe -u src\lex_sem_plot.py
+```
+
+These viewing commands reuse the JSON but regenerate the figure, replacing an existing PNG at the chosen figure path. They do not make OpenAI requests or modify source data or grading checkpoints.
+
+To capture terminal messages for a deliberate build or viewing run:
+
+```powershell
+$plotLog = "logs\lex-sem-plot-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+.\.venv\Scripts\python.exe -u src\lex_sem_plot.py --show 2>&1 | Tee-Object -FilePath $plotLog
+```
+
+### Plot appearance
+
+| Property | Setting |
+|---|---|
+| X-axis | Semantic score |
+| X ticks | `0.0, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0` |
+| Y-axis | Lexical score |
+| Y ticks | `0.0, 0.2, 0.4, 0.6, 0.8, 1.0` |
+| Axis limits | `0.0` through `1.0` on both axes, using linear scales |
+| Positives | Red dots: 20,000 selected qrels pairs, stored as grade `3` |
+| Negatives | Black dots: 20,000 model-graded `0`/`1` pairs |
+| Saved image | PNG, 200 DPI by default |
+
+The axes use the TMM-normalized scores from Stage 3; the semantic axis is not raw cosine similarity. Markers are semi-transparent to reveal overlap. The drawing order is shuffled with the seed so that one whole class is not always drawn over the other. This does not reorder or rewrite the saved JSON.
+
+The scatter compares the requested two cohorts. Qrels positives can span more queries than the negative pool collected by input-order early stopping, so the plot should not be interpreted as a comparison with matched query coverage.
+
+### Cache validation and deliberate rebuilding
+
+A cached file is reused only if it contains exactly 40,000 unique pairs, exactly 20,000 grade-3 positives and 20,000 grade-0/1 negatives, the five required fields, valid string IDs, and finite scores within `[0, 1]`. Grade `2`, duplicate pairs, and incorrect class counts are rejected. The small plot cache may use ordinary compact or pretty-printed JSON formatting.
+
+The cache is validated before raw-source existence checks, so an already built dataset can be plotted even when the large candidate input is unavailable. Cache reuse trusts the saved cohort: it does not recheck the current qrels, source modifications, or exclusion counts. Changing `--seed` during a viewing run changes drawing order but does not resample the saved pairs.
+
+Use `--rebuild` only when deliberately selecting a new dataset, for example after changing input files or the sampling seed:
+
+```powershell
+.\.venv\Scripts\python.exe -u src\lex_sem_plot.py --rebuild --show
+```
+
+An invalid existing cache produces an error explaining that `--rebuild` is required; it is not silently overwritten. Rebuilding requires all three inputs, rescans the full candidate file, and replaces the existing dataset only after successful selection and validation. A failed rebuild leaves the existing dataset intact. A stale `.tmp` file prevents publication until it is resolved or another output path is selected. There is no resume mechanism for the plot-dataset build.
+
+| Option | Default / purpose |
+|---|---|
+| `--qrels` | `msmarco-dataset/qrels.dev.tsv` |
+| `--candidates` | `output/dev-flat-k1000.json` |
+| `--graded` | `output/msmarco-relevance-graded.json` |
+| `--output` | `output/msmarco-20-20-plot-pairs.json` |
+| `--figure` | The selected dataset output path with a `.png` extension |
+| `--pairs-per-class` | `20000`; total dataset size is twice this value |
+| `--seed` | `42`, for sampling on build/rebuild and drawing order on every plot |
+| `--log-every` | Full-pool scan progress every `5000000` records |
+| `--rebuild` | Explicitly regenerate and replace the dataset after successful validation |
+| `--show` | Also open an interactive plot window; the PNG is saved either way |
+
+```powershell
+.\.venv\Scripts\python.exe src\lex_sem_plot.py --help
+```
+
 ## Existing outputs, failures, and reruns
 
 - Embedding requires an empty output directory. Use a new `--output-dir` when rebuilding.
 - Index building refuses an existing final index or its `.tmp` file. Choose a new `--output` when rebuilding.
 - Candidate export protects existing final/temporary outputs. It writes to a `.tmp` file, closes the JSON array and file on successful completion, then renames it to the final `.json` filename. Choose a new output filename when rerunning a smoke test or full job.
 - Embedding, index building, candidate export, and random sampling do not implement resume. Completed embedding shards can remain after interruption, but an incomplete manifest must not be treated as a completed corpus. OpenAI grading supports the checkpoint/resume workflow described in Stage 5.
+- Plotting reuses a valid balanced JSON dataset. Rebuilding that dataset rescans its sources and does not resume a partial build; ordinary viewing regenerates only the figure.
 - Keep log files in `logs/`, outside the embedding output folder. Temporary candidate output from an interrupted job is incomplete and may not be valid JSON; it is not published as the final file.
 - Dataset files, embedding shards, and saved indexes are read as inputs to candidate export. Candidate rows go to the chosen output; first use may also populate the model and Pyserini caches described above.
-- Sampling and grading read their source JSON/TSV inputs without modifying them. Keep the project's one-object-per-line JSON-array layout for later stages. Logs, checkpoints, and final graded JSON are separate artifacts.
+- Sampling, grading, and plot-dataset construction read their source JSON/TSV inputs without modifying them. Keep the project's one-object-per-line JSON-array layout for streamed candidate, sampled, and graded inputs. The bounded plot cache additionally supports compact or pretty-printed JSON. Logs, checkpoints, graded data, the plot dataset, and the PNG are separate artifacts.
 
-The commands in this document are examples to run deliberately. Creating or reading this document does not start downloads, embedding, indexing, candidate generation, sampling, or paid API requests.
+The commands in this document are examples to run deliberately. Creating or reading this document does not start downloads, embedding, indexing, candidate generation, sampling, paid API requests, or plot building/rendering. When scripts change, recheck this guide's filenames, CLI defaults, output schemas, and rerun behavior against the corresponding source and `--help` output.
 
