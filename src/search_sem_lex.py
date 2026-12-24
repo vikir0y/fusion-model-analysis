@@ -6,6 +6,8 @@ approximate retriever, or --max-queries 1 for an explicitly limited smoke run.
 One JSON array stores all candidates; each entry has query_id, passage_id,
 lexical_score, and semantic_score.
 The two score fields are TMM-normalized over that query's completed union.
+Use --no-normalize to keep raw BM25 and cosine scores instead; the default
+output then becomes output/dev-flat-unnorm-k1000.json for FlatIP with k=1000.
 
 Queries use the same normalized FP32 MiniLM embeddings as the stored corpus.
 Only missing scores are backfilled; no passages are re-encoded and no index is
@@ -122,17 +124,19 @@ class DenseVectors:
 class CandidatePoolBuilder:
     """Load retrievers once, then retrieve and complete scores per query."""
 
-    def __init__(self, bm25, dense, model, *, device="cuda:0", threads=12, vectors=None):
+    def __init__(self, bm25, dense, model, *, device="cuda:0", threads=12, vectors=None,
+                 normalize=True):
         self.bm25 = bm25
         self.dense = dense
         self.model = model
         self.device = device
         self.threads = threads
+        self.normalize = normalize
         self.vectors = vectors if vectors is not None else DenseVectors(dense)
         self.similarity = bm25.get_similarity()
 
     def _pool(self, query_id, query, query_vector, lexical_hits, scores, ids):
-        """Complete raw union scores, then normalize each retriever with TMM."""
+        """Complete raw union scores, optionally normalizing each with TMM."""
         lexical = {}
         for hit in lexical_hits:
             pid, score = passage_id(hit.docid), float(hit.score)
@@ -169,7 +173,7 @@ class CandidatePoolBuilder:
                 "lexical_score": float(lexical_score),
                 "semantic_score": semantic_score,
             })
-        if pool:
+        if pool and self.normalize:
             # Compute separate maxima only after every union candidate has
             # both raw scores, including scores backfilled above.
             max_lexical_score = max(row["lexical_score"] for row in pool)
@@ -279,7 +283,9 @@ def main():
     parser.add_argument("--dense-index", choices=("flat", "hnsw"), default="flat")
     parser.add_argument("--index-path", type=Path, help="Override the selected FAISS index path.")
     parser.add_argument("--bm25-index", type=Path, help="Existing local Lucene index; otherwise use the project prebuilt index.")
-    parser.add_argument("--output", type=Path, help="JSON destination; default: output/dev-<dense-index>-k<k>.json.")
+    parser.add_argument("--output", type=Path, help="JSON destination; default: output/dev-<dense-index>[-unnorm]-k<k>.json.")
+    parser.add_argument("--no-normalize", action="store_false", dest="normalize",
+                        help="Keep raw BM25 and cosine scores; add -unnorm to the default output filename.")
     parser.add_argument("--k", type=int, default=1000)
     parser.add_argument("--query-batch-size", type=int, default=32)
     parser.add_argument("--threads", type=int, default=12)
@@ -300,7 +306,8 @@ def main():
         index_path = args.index_path or INDEX_PATHS[args.dense_index]
         if not index_path.is_file():
             raise FileNotFoundError(f"Dense index not found: {index_path}")
-        output = args.output or DEFAULT_OUTPUT_DIR / f"dev-{args.dense_index}-k{args.k}.json"
+        score_suffix = "" if args.normalize else "-unnorm"
+        output = args.output or DEFAULT_OUTPUT_DIR / f"dev-{args.dense_index}{score_suffix}-k{args.k}.json"
         output = output.expanduser().resolve()
         if output.exists() or output.with_name(output.name + ".tmp").exists():
             raise FileExistsError(f"Candidate output or temporary file already exists: {output}")
@@ -331,7 +338,8 @@ def main():
         if bm25.num_docs != dense.ntotal:
             raise ValueError("BM25 and dense indexes have different passage counts.")
         builder = CandidatePoolBuilder(bm25, dense, model, device=str(device),
-                                       threads=args.threads, vectors=vectors)
+                                       threads=args.threads, vectors=vectors,
+                                       normalize=args.normalize)
         generate_candidate_pools(builder, args.queries, output, k=args.k,
                                  query_batch_size=args.query_batch_size,
                                  max_queries=args.max_queries)
