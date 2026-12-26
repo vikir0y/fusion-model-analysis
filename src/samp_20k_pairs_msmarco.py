@@ -147,9 +147,13 @@ def _parse_relevance_grade(response_text):
     if re.fullmatch(r"[0-3]", last_line):
         return int(last_line)
     # A completed explanation can omit the newline before its final grade.
-    # Require sentence-ending punctuation and whitespace, so numbers embedded
-    # in explanations, decimals, and out-of-range grades are not accepted.
-    match = re.search(r"[.!?][ \t]+([0-3])$", last_line)
+    # Keep the whitespace-separated fallback and narrowly accept an attached
+    # grade after a letter and sentence punctuation (e.g. "treat it.1").
+    # Closing quotes can follow that punctuation, as in '..."trend." 0'.
+    # Requiring a letter rejects decimal endings such as "score 1.0".
+    match = re.search(r"[.!?][\"'\u2019\u201d]*[ \t]+([0-3])$", last_line)
+    if match is None:
+        match = re.search(r"(?<=[A-Za-z])[.!?][\"'\u2019\u201d]*([0-3])$", last_line)
     return int(match.group(1)) if match else None
 
 
