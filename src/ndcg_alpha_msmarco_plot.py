@@ -275,7 +275,7 @@ def make_plot(report):
                 color=color, linestyle=linestyle, marker="o", markersize=4,
                 linewidth=1.5, label=label,
             )
-        axis.set_xlabel(r"$\alpha$ (semantic weight)", fontsize=13)
+        axis.set_xlabel(r"$\alpha$ (fusion weight)", fontsize=13)
         axis.set_ylabel(f"Mean NDCG@{report['k']}", fontsize=13)
         axis.set_xlim(0.0, 1.0)
         axis.set_xticks(np.linspace(0.0, 1.0, 6))
